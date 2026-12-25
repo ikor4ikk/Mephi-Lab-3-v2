@@ -14,6 +14,8 @@ enum { REPORT_NAME_LENGTH = sizeof "YYYY-MM-DD_hh-mm-ss.txt" };
 enum { INPUT_LINE_LIMIT = 4096 };
 
 static int accept_input_line(char *line)
+
+
 {
     if (strlen(line) <= INPUT_LINE_LIMIT || line[INPUT_LINE_LIMIT] == '\n') {
         return 1;
