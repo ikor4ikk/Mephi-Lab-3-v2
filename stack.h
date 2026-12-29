@@ -5,6 +5,11 @@
 
 typedef struct StackNode StackNode;
 
+struct StackNode {
+    int value;
+    StackNode *next;
+};
+
 typedef struct {
     StackNode *top;
 } Stack;

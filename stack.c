@@ -2,11 +2,6 @@
 
 #include <stdlib.h>
 
-struct StackNode {
-    int value;
-    StackNode *next;
-};
-
 static void push_node(Stack *stack, StackNode *node)
 {
     node->next = stack->top;
