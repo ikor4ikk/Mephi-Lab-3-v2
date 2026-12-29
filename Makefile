@@ -1,4 +1,7 @@
-.PHONY: all
+.PHONY: all run
+
+run: lab3.exe
+	@.\lab3.exe
 
 all: lab3.exe
 

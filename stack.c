@@ -2,6 +2,11 @@
 
 #include <stdlib.h>
 
+struct StackNode {
+    int value;
+    StackNode *next;
+};
+
 static void push_node(Stack *stack, StackNode *node)
 {
     node->next = stack->top;
@@ -56,37 +61,54 @@ static void move_all(Stack *from, Stack *to)
     }
 }
 
+void stack_move(Stack *from, Stack *to)
+{
+    Stack reversed = {NULL};
+    move_all(from, &reversed);
+    move_all(&reversed, to);
+}
+
 void stack_reverse(Stack *stack)
 {
     Stack reversed = {NULL};
     move_all(stack, &reversed);
-    *stack = reversed;
+    stack_move(&reversed, stack);
 }
 
 int stack_copy(Stack *source, Stack *destination)
 {
-    for (StackNode *node = source->top; node != NULL; node = node->next) {
+    Stack reversed = {NULL};
+    move_all(source, &reversed);
+
+    StackNode *node;
+    while ((node = pop_node(&reversed)) != NULL) {
+        push_node(source, node);
         if (!stack_push(destination, node->value)) {
+            move_all(&reversed, source);
             stack_clear(destination);
             return 0;
         }
     }
-    stack_reverse(destination);
     return 1;
 }
 
 int stack_write(Stack *stack, FILE *file)
 {
-    if (stack->top == NULL) {
+    StackNode *node = pop_node(stack);
+    if (node == NULL) {
         return fputs("(пусто)\n", file) != EOF;
     }
 
-    for (StackNode *node = stack->top; node != NULL; node = node->next) {
-        if (fprintf(file, "%d%s", node->value, node->next ? " " : "\n") < 0) {
-            return 0;
-        }
+    Stack saved = {NULL};
+    int ok = fprintf(file, "%d", node->value) >= 0;
+    push_node(&saved, node);
+
+    while (ok && (node = pop_node(stack)) != NULL) {
+        ok = fprintf(file, " %d", node->value) >= 0;
+        push_node(&saved, node);
     }
-    return 1;
+    move_all(&saved, stack);
+    return ok && fputc('\n', file) != EOF;
 }
 
 void stack_sort_insertion(Stack *stack)

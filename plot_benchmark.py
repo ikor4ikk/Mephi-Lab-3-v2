@@ -1,126 +1,182 @@
 import argparse
 import math
+import statistics
 from pathlib import Path
 
 import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.ticker import EngFormatter, MaxNLocator
+from matplotlib.ticker import FuncFormatter, MultipleLocator
+
+
+TRIALS = 10
+STUDENT_95 = 2.262157163  # Двусторонний интервал, 9 степеней свободы.
+INSERTION = "Прямое включение"
+MERGE = "Слияние"
+BLUE = "#2456A6"
+ORANGE = "#B84E24"
 
 
 def read_measurements(path):
-    groups = {"small": [], "large": []}
+    groups = {"small": {}, "large": {}}
     with path.open(encoding="utf-8") as file:
         rows = (line.split() for line in file if line.strip() and not line.startswith("#"))
-        if next(rows, []) != ["group", "size", "insertion_seconds", "merge_seconds"]:
-            raise ValueError("неверный заголовок файла замеров")
+        if next(rows, []) != ["group", "size", "trial", "insertion_seconds", "merge_seconds"]:
+            raise ValueError("ожидался файл бенчмарка с отдельной строкой для каждого замера")
 
-        for group, size_text, insertion_text, merge_text in rows:
-            if group not in groups:
-                raise ValueError(f"неизвестная группа {group!r}")
-            size = int(size_text)
-            insertion = float(insertion_text)
-            merge = float(merge_text)
-            if size <= 0 or not all(math.isfinite(t) and t > 0 for t in (insertion, merge)):
-                raise ValueError("размер стека и времена должны быть положительными")
-            groups[group].append((size, insertion, merge))
+        for group, size_text, trial_text, insertion_text, merge_text in rows:
+            size, trial = int(size_text), int(trial_text)
+            times = float(insertion_text), float(merge_text)
+            if group not in groups or size < 1 or not 1 <= trial <= TRIALS:
+                raise ValueError("некорректная группа, размер стека или номер повтора")
+            if not all(math.isfinite(value) and value >= 0 for value in times):
+                raise ValueError("время замера должно быть конечным и неотрицательным")
+            sample = groups[group].setdefault(size, {})
+            if trial in sample:
+                raise ValueError(f"повторный замер {trial} для группы {group} и N = {size}")
+            sample[trial] = times
 
-    for group, points in groups.items():
-        if len({size for size, *_ in points}) < 6:
-            raise ValueError(f"для группы {group!r} нужны минимум шесть разных размеров")
-        points.sort()
+    for group, sizes in groups.items():
+        if len(sizes) < 6:
+            raise ValueError(f"для группы {group} нужны минимум шесть размеров")
+        if any(len(sample) != TRIALS for sample in sizes.values()):
+            raise ValueError(f"для каждого размера в группе {group} нужны {TRIALS} замеров")
+        ordered = sorted(sizes)
+        if len({b - a for a, b in zip(ordered, ordered[1:])}) != 1:
+            raise ValueError(f"в группе {group} размеры должны идти с постоянным шагом")
     return groups
 
 
-def crossover_points(points):
-    crossings = []
-    previous = None
-    last_tie = None
-    for size, insertion, merge in points:
-        gap = insertion - merge
-        if gap == 0:
-            last_tie = (size, insertion)
-            continue
+def least_squares(sizes, means, leading_term):
+    # Подбираем два неотрицательных коэффициента для заданных слагаемых.
+    leading = [leading_term(size) for size in sizes]
+    aa = math.fsum(x * x for x in leading)
+    ab = math.fsum(x * size for x, size in zip(leading, sizes))
+    bb = math.fsum(size * size for size in sizes)
+    ay = math.fsum(x * y for x, y in zip(leading, means))
+    by = math.fsum(size * y for size, y in zip(sizes, means))
+    determinant = aa * bb - ab * ab
+    a = (ay * bb - by * ab) / determinant
+    b = (aa * by - ab * ay) / determinant
+    if a >= 0 and b >= 0:
+        return a, b
 
-        if previous is not None:
-            prev_size, prev_insertion, prev_gap = previous
-            if (prev_gap < 0) != (gap < 0):
-                if last_tie is not None:
-                    crossings.append(last_tie)
-                else:
-                    fraction = prev_gap / (prev_gap - gap)
-                    crossings.append((prev_size + fraction * (size - prev_size), prev_insertion + fraction * (insertion - prev_insertion)))
-
-        previous = (size, insertion, gap)
-        last_tie = None
-    return crossings
+    # Если решение вышло за границу, проверяем варианты с одним нулевым коэффициентом.
+    candidates = ((ay / aa, 0.0), (0.0, by / bb))
+    return min(candidates, key=lambda fit: math.fsum((fit[0] * x + fit[1] * size - y) ** 2 for x, size, y in zip(leading, sizes, means)))
 
 
-def label_crossovers(axis, crossings, measured_points):
-    if not crossings:
-        insertion_wins = any(insertion < merge for _, insertion, merge in measured_points)
-        merge_wins = any(merge < insertion for _, insertion, merge in measured_points)
-        tied = any(insertion == merge for _, insertion, merge in measured_points)
-        if not (insertion_wins or merge_wins):
-            message = "Замеренные времена совпадают"
-        else:
-            faster = "Прямое включение" if insertion_wins else "Слияние"
-            message = f"{faster} быстрее" + (" или наравне" if tied else " во всём диапазоне")
-        axis.text(0.03, 0.79, message, transform=axis.transAxes, fontsize=9)
-        return
+def leader_interval(measurements):
+    sizes = sorted(measurements)
+    leaders = []
+    for size in sizes:
+        differences = [insertion - merge for insertion, merge in measurements[size].values()]
+        mean = statistics.mean(differences)
+        margin = STUDENT_95 * statistics.stdev(differences) / math.sqrt(len(differences))
+        leader = None
+        if mean + margin < 0:
+            leader = INSERTION
+        elif mean - margin > 0:
+            leader = MERGE
+        leaders.append(leader)
 
-    formatter = EngFormatter(unit="s", places=2, sep=" ")
-    left, right = axis.get_xlim()
-    midpoint = math.sqrt(left * right) if axis.get_xscale() == "log" else (left + right) / 2
-    for index, (size, time) in enumerate(crossings):
-        x_text = f"{size:.2f}".rstrip("0").rstrip(".").replace(".", ",")
-        y_text = formatter(time).replace(".", ",")
-        axis.plot(size, time, "D", color="#222222", markersize=5, zorder=5, clip_on=False)
+    left_leader, right_leader = leaders[0], leaders[-1]
+    if left_leader is None or right_leader is None or left_leader == right_leader:
+        return None
 
-        # Для точек в правой половине размещаем подпись слева.
-        right_half = size > midpoint
-        axis.annotate(f"N ≈ {x_text}\nt ≈ {y_text}", xy=(size, time), xytext=(-14 if right_half else 14, 24 + 24 * (index % 2)), textcoords="offset points", ha="right" if right_half else "left", va="bottom", fontsize=9, bbox={"boxstyle": "round,pad=0.25", "fc": "white", "ec": "#aaaaaa"}, arrowprops={"arrowstyle": "-", "color": "#444444"}, zorder=6)
+    # Берём границы участков, где преимущество подтверждено на каждом замеренном размере.
+    left = next(index for index, leader in enumerate(leaders) if leader != left_leader) - 1
+    right = next(index for index in reversed(range(len(leaders))) if leaders[index] != right_leader) + 1
+    return sizes[left], sizes[right]
+
+
+def summarize(sizes, scale):
+    points = []
+    for size, trials in sorted(sizes.items()):
+        insertion, merge = zip(*trials.values())
+        insertion_ci = STUDENT_95 * statistics.stdev(insertion) / math.sqrt(len(insertion))
+        merge_ci = STUDENT_95 * statistics.stdev(merge) / math.sqrt(len(merge))
+        points.append((size, statistics.mean(insertion) * scale, insertion_ci * scale, statistics.mean(merge) * scale, merge_ci * scale))
+    return points
+
+
+def format_axis(axis, title, unit, x_step=None):
+    axis.set_title(title, fontsize=12, fontweight="bold", loc="left")
+    axis.set_xlabel("Количество элементов")
+    axis.set_ylabel(f"Среднее время, {unit}")
+    axis.set_axisbelow(True)
+    axis.grid(True, which="major", color="#DCE3EA", linewidth=0.8)
+    axis.spines[["top", "right"]].set_visible(False)
+    axis.xaxis.set_major_formatter(FuncFormatter(lambda value, _: f"{value:,.0f}".replace(",", " ")))
+    if x_step is not None:
+        axis.xaxis.set_major_locator(MultipleLocator(x_step))
+
+
+def plot_measurements(axis, sizes, means, errors, name, color, marker):
+    return axis.errorbar(sizes, means, yerr=errors, fmt=f"{marker}-", color=color, linewidth=1.6, markersize=4, capsize=3, elinewidth=1, label=name)
 
 
 def draw(groups, output):
-    figure, axes = plt.subplots(2, 2, figsize=(12, 8), layout="constrained")
-    figure.suptitle("Время сортировки стека", fontsize=17)
+    small_points = summarize(groups["small"], 1_000_000)
+    large_points = summarize(groups["large"], 1_000)
+    small_sizes, small_insertion, small_insertion_ci, small_merge, small_merge_ci = zip(*small_points)
+    sizes, insertion, insertion_ci, merge, merge_ci = zip(*large_points)
 
-    for row, (group, title) in enumerate((("small", "Малые стеки"), ("large", "Большие стеки"))):
-        points = groups[group]
-        crossings = crossover_points(points)
-        measured_sizes = {size for size, _, _ in points}
+    a, b = least_squares(sizes, insertion, lambda size: size ** 2)
+    c, d = least_squares(sizes, merge, lambda size: size * math.log2(size))
+    curve_sizes = [sizes[0] + (sizes[-1] - sizes[0]) * index / 200 for index in range(201)]
+    insertion_fit = [a * size ** 2 + b * size for size in curve_sizes]
+    merge_fit = [c * size * math.log2(size) + d * size for size in curve_sizes]
 
-        # На обеих шкалах используем одну точку пересечения. Обычные маркеры ставим в точках замеров.
-        curve = sorted(points + [(size, time, time) for size, time in crossings if size not in measured_sizes])
-        sizes, insertion, merge = zip(*curve)
-        markers = [index for index, size in enumerate(sizes) if size in measured_sizes]
+    figure, axes = plt.subplots(2, 2, figsize=(14, 9), layout="constrained")
+    figure.set_facecolor("#F4F7FA")
+    figure.suptitle("Время сортировки стека", fontsize=18, fontweight="bold")
+    insertion_axis, merge_axis, compare_axis, small_axis = axes.flat
 
-        for column, scale in enumerate(("linear", "log")):
-            axis = axes[row, column]
-            scale_label = "линейные оси" if scale == "linear" else "логарифмические оси"
-            axis.set_title(f"{title} · {scale_label}")
-            axis.set_xscale(scale)
-            axis.set_yscale(scale)
-            axis.plot(sizes, insertion, "o-", markevery=markers, color="#2456a6", label="Прямое включение")
-            axis.plot(sizes, merge, "s-", markevery=markers, color="#b84e24", label="Слияние")
-            axis.set_xlabel("Число элементов")
-            axis.set_ylabel("Среднее время")
-            axis.yaxis.set_major_formatter(EngFormatter(unit="s", sep=" "))
-            axis.grid(True, which="major", alpha=0.25)
-            axis.legend(loc="upper left")
-            if scale == "linear":
-                axis.set_ylim(bottom=0)
-                axis.xaxis.set_major_locator(MaxNLocator(integer=True))
-            label_crossovers(axis, crossings, points)
+    for axis, title, means, errors, fit, name, color, marker, formula in (
+        (insertion_axis, "Большие стеки · прямое включение", insertion, insertion_ci, insertion_fit, INSERTION, BLUE, "o", "Модель a·N² + b·N"),
+        (merge_axis, "Большие стеки · слияние", merge, merge_ci, merge_fit, MERGE, ORANGE, "s", "Модель c·N·log₂(N) + d·N"),
+    ):
+        format_axis(axis, title, "мс", x_step=2000)
+        measured = plot_measurements(axis, sizes, means, errors, name, color, marker)
+        model, = axis.plot(curve_sizes, fit, "--", color=color, linewidth=1.5, label=formula)
+        axis.set_ylim(bottom=min(0, *(mean - error for mean, error in zip(means, errors))))
+        axis.legend(handles=[measured, model], loc="upper left")
 
+    compare_axis.set_yscale("log", nonpositive="mask")
+    format_axis(compare_axis, "Большие стеки · линейный размер, логарифмическое время", "мс", x_step=2000)
+    compare_axis.grid(True, which="minor", axis="y", color="#EDF1F5", linewidth=0.6)
+    insertion_measured = plot_measurements(compare_axis, sizes, insertion, insertion_ci, INSERTION, BLUE, "o")
+    merge_measured = plot_measurements(compare_axis, sizes, merge, merge_ci, MERGE, ORANGE, "s")
+    insertion_model, = compare_axis.plot(curve_sizes, insertion_fit, "--", color=BLUE, linewidth=1.5, label="Модель включения")
+    merge_model, = compare_axis.plot(curve_sizes, merge_fit, "--", color=ORANGE, linewidth=1.5, label="Модель слияния")
+    compare_axis.set_xlim(0, (sizes[-1] // 2000 + 1) * 2000)
+    compare_axis.legend(handles=[insertion_measured, merge_measured, insertion_model, merge_model], loc="upper left")
+
+    format_axis(small_axis, "Малые стеки · интервал смены лидера", "мкс", x_step=10)
+    small_insertion_measured = plot_measurements(small_axis, small_sizes, small_insertion, small_insertion_ci, INSERTION, BLUE, "o")
+    small_merge_measured = plot_measurements(small_axis, small_sizes, small_merge, small_merge_ci, MERGE, ORANGE, "s")
+    small_axis.set_ylim(bottom=min(0, *(mean - error for mean, error in zip(small_insertion + small_merge, small_insertion_ci + small_merge_ci))))
+    legend = [small_insertion_measured, small_merge_measured]
+    interval = leader_interval(groups["small"])
+    if interval is not None:
+        left, right = interval
+        band = small_axis.axvspan(left, right, color="#8C79B8", alpha=0.20, zorder=0, label=f"Интервал смены · {left}–{right} элементов")
+        for boundary in interval:
+            small_axis.axvline(boundary, color="#695792", linestyle=":", linewidth=1.2)
+        legend.append(band)
+    else:
+        small_axis.text(0.03, 0.78, "Устойчивая смена лидера не подтверждена", transform=small_axis.transAxes, fontsize=9)
+    small_axis.legend(handles=legend, loc="upper left")
+
+    figure.supxlabel("Точки — среднее из 10 замеров. Усы — 95%-й доверительный интервал среднего.", fontsize=10, color="#394757")
     figure.savefig(output, dpi=160)
     plt.close(figure)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Четыре графика сравнения сортировок стека.")
+    parser = argparse.ArgumentParser(description="Сравнение сортировок стека на четырёх графиках.")
     parser.add_argument("input", type=Path, nargs="?", default=Path("benchmark.txt"))
     parser.add_argument("output", type=Path, nargs="?", default=Path("benchmark.png"))
     args = parser.parse_args()
@@ -132,3 +188,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+

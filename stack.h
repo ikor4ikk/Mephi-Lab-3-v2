@@ -3,10 +3,7 @@
 
 #include <stdio.h>
 
-typedef struct StackNode {
-    int value;
-    struct StackNode *next;
-} StackNode;
+typedef struct StackNode StackNode;
 
 typedef struct {
     StackNode *top;
@@ -16,6 +13,9 @@ int stack_push(Stack *stack, int value);
 int stack_pop(Stack *stack, int *value);
 void stack_clear(Stack *stack);
 void stack_reverse(Stack *stack);
+
+/* Переносит узлы из from на вершину to, сохраняя их порядок. */
+void stack_move(Stack *from, Stack *to);
 
 /* Перед копированием destination должен быть пустым. При ошибке он остаётся пустым. */
 int stack_copy(Stack *source, Stack *destination);

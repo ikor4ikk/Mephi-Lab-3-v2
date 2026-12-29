@@ -1,6 +1,7 @@
 #include "benchmark.h"
 #include "stack.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -11,26 +12,53 @@
 #include <shellapi.h>
 
 enum { REPORT_NAME_LENGTH = sizeof "YYYY-MM-DD_hh-mm-ss.txt" };
-enum { INPUT_LINE_LIMIT = 4096 };
+enum { INPUT_CHUNK_SIZE = 256 };
 
-static int accept_input_line(char *line)
-
-
+static char *read_line(void)
 {
-    if (strlen(line) <= INPUT_LINE_LIMIT || line[INPUT_LINE_LIMIT] == '\n') {
-        return 1;
+    char chunk[INPUT_CHUNK_SIZE + 1];
+    size_t capacity = sizeof chunk;
+    size_t length = 0;
+    char *line = malloc(capacity);
+    if (line == NULL) {
+        printf("Не хватает памяти.\n");
+        return NULL;
     }
 
-    scanf("%*[^\n]");
-    scanf("%*c");
+    while (fgets(chunk, sizeof chunk, stdin) != NULL) {
+        size_t chunk_length = strlen(chunk);
+        if (chunk_length + 1 > capacity - length) {
+            char *larger = NULL;
+            if (capacity <= (size_t)-1 - INPUT_CHUNK_SIZE) {
+                larger = realloc(line, capacity + INPUT_CHUNK_SIZE);
+            }
+            if (larger == NULL) {
+                free(line);
+                printf("Не хватает памяти.\n");
+                return NULL;
+            }
+            line = larger;
+            capacity += INPUT_CHUNK_SIZE;
+        }
 
-    printf("Строка слишком длинная. Предел — %d байт.\n", INPUT_LINE_LIMIT);
-    return 0;
+        memcpy(line + length, chunk, chunk_length + 1);
+        length += chunk_length;
+        if (chunk_length > 0 && chunk[chunk_length - 1] == '\n') {
+            line[length - 1] = '\0';
+            return line;
+        }
+    }
+
+    if (length == 0 || ferror(stdin)) {
+        free(line);
+        return NULL;
+    }
+    return line;
 }
 
 static int is_space(char ch)
 {
-    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\v' || ch == '\f';
+    return ch == ' ';
 }
 
 static char *skip_space(char *text)
@@ -44,6 +72,10 @@ static char *skip_space(char *text)
 static int read_int(char **cursor, int *value)
 {
     char *first = skip_space(*cursor);
+    if (isspace((unsigned char)*first)) {
+        return 0;
+    }
+
     char *end;
 
     errno = 0;
@@ -59,18 +91,17 @@ static int read_int(char **cursor, int *value)
 
 static int ask_int(char *input_hint, int *value)
 {
-    char line[INPUT_LINE_LIMIT + 2];
     while (1) {
         printf("%s", input_hint);
-        if (fgets(line, sizeof line, stdin) == NULL) {
+        char *line = read_line();
+        if (line == NULL) {
             return 0;
-        }
-        if (!accept_input_line(line)) {
-            continue;
         }
 
         char *cursor = line;
-        if (read_int(&cursor, value) && *cursor == '\0') {
+        int ok = read_int(&cursor, value) && *cursor == '\0';
+        free(line);
+        if (ok) {
             return 1;
         }
         printf("Введите одно целое число.\n");
@@ -79,15 +110,12 @@ static int ask_int(char *input_hint, int *value)
 
 static int ask_initial_stack(Stack *stack)
 {
-    char *input_hint = "Начальный стек от вершины ко дну через пробел (Enter — пустой)\n> ";
-    char line[INPUT_LINE_LIMIT + 2];
+    char *input_hint = "Введите целые числа, начиная с вершины стека. Разделяйте числа пробелами (Enter — пустой стек).\n> ";
     while (1) {
         printf("%s", input_hint);
-        if (fgets(line, sizeof line, stdin) == NULL) {
+        char *line = read_line();
+        if (line == NULL) {
             return 0;
-        }
-        if (!accept_input_line(line)) {
-            continue;
         }
 
         char *cursor = skip_space(line);
@@ -97,12 +125,15 @@ static int ask_initial_stack(Stack *stack)
                 break;
             }
             if (!stack_push(stack, value)) {
+                free(line);
                 printf("Не хватает памяти.\n");
                 stack_clear(stack);
                 return 0;
             }
         }
-        if (*cursor == '\0') {
+        int ok = *cursor == '\0';
+        free(line);
+        if (ok) {
             stack_reverse(stack);
             return 1;
         }
@@ -136,7 +167,7 @@ static FILE *open_new_report(char name[REPORT_NAME_LENGTH])
 static int write_report(FILE *file, Stack *original, Stack *sorted, SortTimes *times)
 {
     double difference = times->insertion - times->merge;
-    int ok = fputs("Порядок вывода — от вершины ко дну.\n\nИсходный стек\n", file) != EOF && stack_write(original, file) && fputs("\nОтсортированный стек\n", file) != EOF && stack_write(sorted, file) && fprintf(file, "\nПрямое включение: %.6f мс\nСлияние: %.6f мс\n\n", times->insertion * 1e3, times->merge * 1e3) >= 0;
+    int ok = fputs("Порядок вывода — начиная с вершины стека.\n\nИсходный стек\n", file) != EOF && stack_write(original, file) && fputs("\nОтсортированный стек\n", file) != EOF && stack_write(sorted, file) && fprintf(file, "\nПрямое включение: %.6f мс\nСлияние: %.6f мс\n\n", times->insertion * 1e3, times->merge * 1e3) >= 0;
     if (!ok) {
         return 0;
     }
@@ -163,15 +194,23 @@ static int save_report(char name[REPORT_NAME_LENGTH], Stack *original, Stack *so
 
 static void print_stack(Stack *stack)
 {
-    StackNode *node = stack->top;
-    if (node == NULL) {
+    Stack copy = {NULL};
+    if (!stack_copy(stack, &copy)) {
+        printf("Не хватает памяти для копирования стека.\n");
+        return;
+    }
+
+    int value;
+    if (!stack_pop(&copy, &value)) {
         printf("(пусто)\n");
         return;
     }
 
-    for (; node != NULL; node = node->next) {
-        printf("%d%s", node->value, node->next ? " " : "\n");
+    printf("%d", value);
+    while (stack_pop(&copy, &value)) {
+        printf(" %d", value);
     }
+    printf("\n");
 }
 
 static void sort_and_report(Stack *stack)
@@ -189,11 +228,10 @@ static void sort_and_report(Stack *stack)
         printf("Не удалось записать отчёт.\n");
     } else {
         printf("Отчёт сохранён в %s\n", name);
-        printf("Отсортированный стек от вершины ко дну\n");
+        printf("Отсортированный стек (вывод с вершины)\n");
         print_stack(&merge);
         stack_clear(stack);
-        *stack = merge;
-        merge.top = NULL;
+        stack_move(&merge, stack);
     }
 
     stack_clear(&insertion);
@@ -226,7 +264,7 @@ static void stack_menu(void)
             }
             break;
         case 3:
-            printf("Стек от вершины ко дну\n");
+            printf("Стек (вывод с вершины)\n");
             print_stack(&stack);
             break;
         case 4:
@@ -248,7 +286,7 @@ static void benchmark_menu(void)
     }
 
     printf("Замеры сохранены в %s\n", BENCHMARK_RESULTS);
-    if (system("python plot_benchmark.py " BENCHMARK_RESULTS " > NUL 2>&1") == 0) {
+    if (system("python plot_benchmark.py " BENCHMARK_RESULTS " " BENCHMARK_PLOT " > NUL 2>&1") == 0) {
         printf("Графики сохранены в %s\n", BENCHMARK_PLOT);
     } else {
         printf("Не удалось построить графики. Проверьте Python и matplotlib.\n");
@@ -269,17 +307,12 @@ static FILE *open_argument(int index)
 
 static int show_file(int argc, char **argv)
 {
-    int index;
-    if (argc == 3 && strcmp(argv[1], "--file") == 0) {
-        index = 2;
-    } else if (argc == 2 && strncmp(argv[1], "--", 2) != 0) {
-        index = 1;
-    } else {
-        printf("Использование: lab3 [--file] ИМЯ_ФАЙЛА\n");
+    if (argc < 3 || strcmp(argv[1], "--file") != 0 || argv[2][0] == '\0') {
+        printf("Использование: lab3 --file ИМЯ_ФАЙЛА\n");
         return EXIT_FAILURE;
     }
 
-    FILE *file = open_argument(index);
+    FILE *file = open_argument(2);
     if (file == NULL) {
         printf("Не удалось открыть файл.\n");
         return EXIT_FAILURE;
